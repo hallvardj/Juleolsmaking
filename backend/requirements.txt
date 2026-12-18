@@ -1,3 +1,5 @@
+beautifulsoup4
+dotenv
 google-api-python-client
 google-auth-httplib2
 google-auth-oauthlib
@@ -6,4 +8,7 @@ numpy
 openpyxl
 pandas
 PyQt5
+questionary
+requests
 scikit-learn
+tabulate
