@@ -15,6 +15,9 @@ from urllib3.util.retry import Retry
 
 import juleol
 
+PIDS_COLS = ["Navn", "productIds"]
+FILL_COLS = ["Navn", "productIds", "productId", "links"]
+
 dotenv.load_dotenv(".env")
 
 api_url = "https://apis.vinmonopolet.no/products/v0/details-normal"
@@ -87,95 +90,109 @@ def scrape_info(pid: str):
     return info
 
 
+def get_possible_pids(df: pd.DataFrame) -> pd.DataFrame:
+    pids_csv = Path("pids.csv")
+    if pids_csv.exists():
+        # pids should only have columns Navn and pids
+        pids = pd.read_csv(pids_csv)[PIDS_COLS]
+        pids["productIds"] = pids["productIds"].apply(eval)
+    else:
+        pids = df[PIDS_COLS[:-1]].copy()
+        pids["productIds"] = [[] for _ in range(len(pids))]
+
+    pids = pids.drop_duplicates(subset=["Navn"])
+
+    need_pids = pids["productIds"].map(len) == 0
+    print(
+        f"Found {need_pids.sum()} cached items, {(~need_pids).sum()} remaining"
+    )
+    pids.loc[need_pids, "productIds"] = pids.loc[need_pids, "Navn"].apply(
+        get_product_id
+    )
+    pids.to_csv(pids_csv, index=False)
+    return pids
+
+
+def fill_pids(pids: pd.DataFrame, interactive: bool):
+    fill_csv = Path("to_fill.csv")
+    if fill_csv.exists():
+        df = pd.read_csv(fill_csv)
+        df["productIds"] = df["productIds"].apply(eval)
+        df["links"] = df["links"].apply(
+            lambda x: eval(x) if pd.notna(x) else []
+        )
+        df["productId"] = df["productId"].astype("string")
+    else:
+        df = pids[FILL_COLS].copy()
+        df["productId"] = pd.NA
+        df["links"] = [[] for _ in range(len(pids))]
+
+    todo = df[df["productId"].isna()]
+    print(f"Todo: {todo.size}/{df.size}")
+
+    has_one_id = todo["productIds"].map(len) == 1
+    df.loc[has_one_id, "productId"] = df.loc[has_one_id, "productIds"].str[0]
+
+    has_multiple_ids = todo["productIds"].map(len) > 1
+    df.loc[has_multiple_ids, "links"] = [
+        [norm_url.format(pid=pid) for pid in pid_list]
+        for pid_list in df.loc[has_multiple_ids, "productIds"]
+    ]
+
+    if interactive:
+        for i, row in df[
+            (df["productIds"].map(len) > 1) & df["productId"].isna()
+        ].iterrows():
+            for link in row["links"]:
+                webbrowser.open_new_tab(link)
+
+            c = questionary.select(
+                f"Select correct product ID for {row['Navn']} ({row['year']}) (ABV: {row['ABV']}, L: {row['Volum (L)']}, price: {row['Pris (kr)']})",
+                row["productIds"],
+            ).ask()
+            if not c:
+                break
+            df.loc[i, "productId"] = c
+            df.to_csv(fill_csv, index=False)
+
+        print(
+            "The following entires have no matching product IDs, "
+            "please provide manually."
+        )
+        for i, row in df[
+            (df["productIds"].map(len) == 0)
+            & df["productId"].isna()
+            & (df["ABV"] >= 0.05)
+        ].iterrows():
+            while True:
+                pid = input(
+                    f"Enter ID for {row['Navn']} ({row['year']}) (ABV: {row['ABV']}, L: {row['Volum (L)']}, price: {row['Pris (kr)']}): "
+                )
+                if not pid:
+                    break
+                if pid.isdigit():
+                    df.loc[i, "productId"] = pid
+                    df.to_csv(fill_csv, index=False)
+                    break
+                print("ID must be a number")
+
+    return df
+
+
+def get_info(df: pd.DataFrame):
+    results = df["productIds"].apply(lambda x: scrape_info(x[0]))
+    print(results)
+    df = df.join(pd.DataFrame(results.tolist(), index=df.index))
+    df.to_csv("enhanced.csv")
+
+
 parser = argparse.ArgumentParser()
 parser.add_argument("-i", "--interactive", action="store_true")
 args = parser.parse_args()
 
-csv = Path("pids.csv")
+stats = juleol.get_data("Statistikk Juleøl.xlsx")
+enriched_csv = Path("enriched.csv")
 
-if csv.exists():
-    pids = pd.read_csv(csv)
-else:
-    pids = juleol.get_data("Statistikk Juleøl.xlsx")
-    pids["productIds"] = pids["Navn"].apply(get_product_id)
-    pids.to_csv(csv, index=False)
-
-df = pids.copy()
-df["productIds"] = df["productIds"].apply(eval)
-has_one_id = df["productIds"].map(len) == 1
-
-df.loc[has_one_id, "productId"] = df.loc[has_one_id, "productIds"].str[0]
-
-has_multiple_ids = df["productIds"].map(len) > 1
-df.loc[has_multiple_ids, "links"] = [
-    [norm_url.format(pid=pid) for pid in pid_list]
-    for pid_list in df.loc[has_multiple_ids, "productIds"]
-]
-
-df = df[df["productIds"].map(len) != 1]
-df = df.drop(
-    columns=[
-        "Score Espen",
-        "Score Bjønna",
-        "Score Hallvard",
-        "Score Kristaver",
-        "Score Total",
-    ]
-)
-
-
-to_fill = Path("to_fill.csv")
-
-# Should maybe move up
-if to_fill.exists():
-    tmp = pd.read_csv(to_fill)
-    df = tmp[tmp["productIds"].map(len) != 1]
-    df["productIds"] = df["productIds"].apply(eval)
-    df["links"] = df["links"].apply(lambda x: eval(x) if pd.notna(x) else [])
-    df["productId"] = df["productId"].astype("string")
-
-if args.interactive:
-    for i, row in df[
-        (df["productIds"].map(len) > 1) & df["productId"].isna()
-    ].iterrows():
-        for link in row["links"]:
-            webbrowser.open_new_tab(link)
-
-        c = questionary.select(
-            f"Select correct product ID for {row['Navn']} ({row['year']}) (ABV: {row['ABV']}, L: {row['Volum (L)']}, price: {row['Pris (kr)']})",
-            row["productIds"],
-        ).ask()
-        if not c:
-            break
-        df.loc[i, "productId"] = c
-        df.to_csv(to_fill, index=False)
-
-    print(
-        "The following entires have no matching product IDs, "
-        "please provide manually."
-    )
-    for i, row in df[
-        (df["productIds"].map(len) == 0)
-        & df["productId"].isna()
-        & (df["ABV"] >= 0.05)
-    ].iterrows():
-        while True:
-            pid = input(
-                f"Enter ID for {row['Navn']} ({row['year']}) (ABV: {row['ABV']}, L: {row['Volum (L)']}, price: {row['Pris (kr)']}): "
-            )
-            if not pid:
-                break
-            if pid.isdigit():
-                df.loc[i, "productId"] = pid
-                df.to_csv(to_fill, index=False)
-                break
-            print("ID must be a number")
-
-print(pids.shape)
-print(df.shape)
-
-if False:
-    results = dd["productIds"].apply(lambda x: scrape_info(x[0]))
-    print(results)
-    dd = dd.join(pd.DataFrame(results.tolist(), index=dd.index))
-    dd.to_csv("enhanced.csv")
+pids = get_possible_pids(stats)
+exit()
+pids = fill_pids(pids)
