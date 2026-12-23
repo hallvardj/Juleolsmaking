@@ -1,8 +1,6 @@
-import argparse
 import json
 import os
 from pathlib import Path
-import time
 import webbrowser
 
 from bs4 import BeautifulSoup
@@ -16,7 +14,34 @@ from urllib3.util.retry import Retry
 import juleol
 
 PIDS_COLS = ["Navn", "productIds"]
-FILL_COLS = ["Navn", "productIds", "productId", "links"]
+FILL_COLS = [
+    "Navn",
+    "Bryggeri",
+    "Type",
+    "ABV",
+    "Volum (L)",
+    "Pris (kr)",
+    "year",
+    "productIds",
+    "productId",
+    "links",
+]
+STATE_COLS = ["Navn", "productIds", "productId", "links"]
+ALL_COLS = [
+    "Nummer",
+    "Navn",
+    "Bryggeri",
+    "Type",
+    "ABV",
+    "Volum (L)",
+    "Pris (kr)",
+    "Score Espen",
+    "Score Bjønna",
+    "Score Hallvard",
+    "Score Kristaver",
+    "Score Total",
+    "year",
+]
 
 dotenv.load_dotenv(".env")
 
@@ -96,6 +121,8 @@ def get_possible_pids(df: pd.DataFrame) -> pd.DataFrame:
         # pids should only have columns Navn and pids
         pids = pd.read_csv(pids_csv)[PIDS_COLS]
         pids["productIds"] = pids["productIds"].apply(eval)
+        # Add rows not in pids
+        pids.add(df[~df["Navn"].isin(pids["Navn"])])
     else:
         pids = df[PIDS_COLS[:-1]].copy()
         pids["productIds"] = [[] for _ in range(len(pids))]
@@ -104,78 +131,73 @@ def get_possible_pids(df: pd.DataFrame) -> pd.DataFrame:
 
     need_pids = pids["productIds"].map(len) == 0
     print(
-        f"Found {need_pids.sum()} cached items, {(~need_pids).sum()} remaining"
+        f"PIDS: Found {(~need_pids).sum()} cached items, {need_pids.sum()} remaining"
     )
     pids.loc[need_pids, "productIds"] = pids.loc[need_pids, "Navn"].apply(
         get_product_id
+    )
+    print(
+        f"Unable to find productIds for {(pids['productIds'].map(len) == 0).sum()} items"
     )
     pids.to_csv(pids_csv, index=False)
     return pids
 
 
-def fill_pids(pids: pd.DataFrame, interactive: bool):
-    fill_csv = Path("to_fill.csv")
-    if fill_csv.exists():
-        df = pd.read_csv(fill_csv)
-        df["productIds"] = df["productIds"].apply(eval)
-        df["links"] = df["links"].apply(
-            lambda x: eval(x) if pd.notna(x) else []
-        )
-        df["productId"] = df["productId"].astype("string")
-    else:
-        df = pids[FILL_COLS].copy()
-        df["productId"] = pd.NA
-        df["links"] = [[] for _ in range(len(pids))]
+def fill_pids(stats: pd.DataFrame, pids: pd.DataFrame):
+    COLS = ["Navn", "Bryggeri", "Type", "ABV", "Volum (L)", "Pris (kr)", "year"]
 
-    todo = df[df["productId"].isna()]
-    print(f"Todo: {todo.size}/{df.size}")
+    pids_filled = Path("pids_filled.csv")
 
-    has_one_id = todo["productIds"].map(len) == 1
+    df = pd.merge(stats[COLS], pids, how="outer", on="Navn")
+
+    has_one_id = df["productIds"].map(len) == 1
     df.loc[has_one_id, "productId"] = df.loc[has_one_id, "productIds"].str[0]
 
-    has_multiple_ids = todo["productIds"].map(len) > 1
+    has_multiple_ids = df["productIds"].map(len) > 1
     df.loc[has_multiple_ids, "links"] = [
         [norm_url.format(pid=pid) for pid in pid_list]
         for pid_list in df.loc[has_multiple_ids, "productIds"]
     ]
 
-    if interactive:
-        for i, row in df[
-            (df["productIds"].map(len) > 1) & df["productId"].isna()
-        ].iterrows():
-            for link in row["links"]:
-                webbrowser.open_new_tab(link)
+    for i, row in df[
+        (df["productIds"].map(len) > 1) & df["productId"].isna()
+    ].iterrows():
+        for link in row["links"]:
+            webbrowser.open_new_tab(link)
 
-            c = questionary.select(
-                f"Select correct product ID for {row['Navn']} ({row['year']}) (ABV: {row['ABV']}, L: {row['Volum (L)']}, price: {row['Pris (kr)']})",
-                row["productIds"],
-            ).ask()
-            if not c:
+        c = questionary.select(
+            f"Select correct product ID for {row['Navn']} ({row['year']}) (ABV: {row['ABV']}, L: {row['Volum (L)']}, price: {row['Pris (kr)']})",
+            row["productIds"] + [questionary.Choice(title="None")],
+        ).ask()
+        if c == "None":
+            df.loc[i, "productId"] = pd.NA
+        df.loc[i, "productId"] = c
+
+    df = df.drop("links", axis=1)
+
+    print(
+        "The following entires have no matching product IDs, "
+        "please provide manually."
+    )
+    for i, row in df[
+        (df["productIds"].map(len) == 0)
+        & df["productId"].isna()
+        & (df["ABV"] >= 0.05)
+    ].iterrows():
+        while True:
+            pid = input(
+                f"Enter ID for {row['Navn']} ({row['year']}) (ABV: {row['ABV']}, L: {row['Volum (L)']}, price: {row['Pris (kr)']}): "
+            )
+            if not pid:
                 break
-            df.loc[i, "productId"] = c
-            df.to_csv(fill_csv, index=False)
+            if pid.isdigit():
+                df.loc[i, "productId"] = pid
+                break
+            print("ID must be a number")
 
-        print(
-            "The following entires have no matching product IDs, "
-            "please provide manually."
-        )
-        for i, row in df[
-            (df["productIds"].map(len) == 0)
-            & df["productId"].isna()
-            & (df["ABV"] >= 0.05)
-        ].iterrows():
-            while True:
-                pid = input(
-                    f"Enter ID for {row['Navn']} ({row['year']}) (ABV: {row['ABV']}, L: {row['Volum (L)']}, price: {row['Pris (kr)']}): "
-                )
-                if not pid:
-                    break
-                if pid.isdigit():
-                    df.loc[i, "productId"] = pid
-                    df.to_csv(fill_csv, index=False)
-                    break
-                print("ID must be a number")
+    df = df.drop("productIds", axis=1)
 
+    df.to_csv(pids_filled, index=False)
     return df
 
 
@@ -186,13 +208,14 @@ def get_info(df: pd.DataFrame):
     df.to_csv("enhanced.csv")
 
 
-parser = argparse.ArgumentParser()
-parser.add_argument("-i", "--interactive", action="store_true")
-args = parser.parse_args()
+def main() -> None:
+    stats = juleol.get_data("Statistikk Juleøl.xlsx")
+    enriched_csv = Path("enriched.csv")
 
-stats = juleol.get_data("Statistikk Juleøl.xlsx")
-enriched_csv = Path("enriched.csv")
+    pids = get_possible_pids(stats)
+    pids = fill_pids(stats, pids)
+    print(pids.to_string())
 
-pids = get_possible_pids(stats)
-exit()
-pids = fill_pids(pids)
+
+if __name__ == "__main__":
+    main()
